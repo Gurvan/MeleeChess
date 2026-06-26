@@ -18,18 +18,19 @@ let dolphin;
 function getPaths() {
   const userDataPath = app.getPath("userData");
   const netplayPath = path.join(userDataPath, "netplay");
+  const userPath = path.join(netplayPath, "User");
 
   return {
     appDataPath: app.getPath("appData"),
     buildPath: path.join(__dirname, "build"),
     customReplayFolderPath: path.join(userDataPath, "Replays"),
-    dolphinIniPath: path.join(netplayPath, "User", "Config", "Dolphin.ini"),
+    dolphinIniPath: path.join(userPath, "Config", "Dolphin.ini"),
     netplayPath,
-    slippiNetplayPath: path.join(app.getPath("appData"), "Slippi Launcher", "netplay"),
+    slippiLauncherPath: path.join(app.getPath("appData"), "Slippi Launcher"),
     sysGeckoPath: path.join(netplayPath, "Sys", "GameSettings", "GALE01r2.ini"),
     userDataPath,
-    userGeckoPath: path.join(netplayPath, "User", "GameSettings", "GALE01.ini"),
-    userPath: path.join(netplayPath, "User"),
+    userGeckoPath: path.join(userPath, "GameSettings", "GALE01.ini"),
+    userPath,
   };
 }
 
@@ -200,16 +201,70 @@ async function resolveDolphinPath(netplayPath) {
   return foundPath;
 }
 
+async function pathExistsWithDolphinIni(userPath) {
+  return (await fs.pathExists(path.join(userPath, "Config", "Dolphin.ini"))) ? userPath : null;
+}
+
+async function resolveSlippiInstall(paths) {
+  const launcherCandidates = [
+    path.join(paths.slippiLauncherPath, "netplay-beta"),
+    path.join(paths.slippiLauncherPath, "netplay"),
+  ];
+  const userCandidates = [
+    path.join(paths.appDataPath, "slippi-dolphin", "netplay-beta"),
+    path.join(paths.appDataPath, "slippi-dolphin", "netplay"),
+    path.join(paths.appDataPath, "SlippiOnline"),
+    path.join(paths.appDataPath, "SlippiPlayback"),
+  ];
+
+  for (const launcherPath of launcherCandidates) {
+    if (!(await fs.pathExists(launcherPath))) {
+      continue;
+    }
+
+    const bundledUserPath =
+      (await pathExistsWithDolphinIni(path.join(launcherPath, "User"))) ||
+      (await pathExistsWithDolphinIni(launcherPath));
+    const externalUserPath = await firstExistingPath(userCandidates, pathExistsWithDolphinIni);
+
+    return {
+      launcherPath,
+      userPath: bundledUserPath || externalUserPath,
+    };
+  }
+
+  return null;
+}
+
+async function firstExistingPath(candidates, predicate) {
+  for (const candidate of candidates) {
+    const foundPath = await predicate(candidate);
+    if (foundPath) {
+      return foundPath;
+    }
+  }
+
+  return null;
+}
+
 async function prepareSlippiRuntime() {
   const paths = getPaths();
+  const slippiInstall = await resolveSlippiInstall(paths);
 
-  if (!(await fs.pathExists(paths.slippiNetplayPath))) {
+  if (!slippiInstall) {
     throw new Error(
-      `Slippi Launcher netplay folder was not found at ${paths.slippiNetplayPath}. Install Slippi Launcher from ${SLIPPI_DOWNLOAD_URL}, then open it once so it can create its netplay files.`,
+      `Slippi Launcher netplay files were not found in ${paths.slippiLauncherPath}. Install Slippi Launcher from ${SLIPPI_DOWNLOAD_URL}, then open it once so it can create its netplay files.`,
     );
   }
 
-  await fs.copy(paths.slippiNetplayPath, paths.netplayPath);
+  if (!slippiInstall.userPath) {
+    throw new Error(
+      `Slippi Dolphin config was not found. Open Slippi Launcher and start Slippi Dolphin once, then restart Melee Chess.`,
+    );
+  }
+
+  await fs.copy(slippiInstall.launcherPath, paths.netplayPath);
+  await fs.copy(slippiInstall.userPath, paths.userPath);
   await fs.ensureDir(paths.customReplayFolderPath);
 
   const isoPath = await getIsoPath(paths.dolphinIniPath);
@@ -232,8 +287,9 @@ async function getRuntime() {
 }
 
 async function promptForSlippiInstallIfNeeded() {
-  const { slippiNetplayPath } = getPaths();
-  if (await fs.pathExists(slippiNetplayPath)) {
+  const paths = getPaths();
+  const slippiInstall = await resolveSlippiInstall(paths);
+  if (slippiInstall?.userPath) {
     return;
   }
 
@@ -243,9 +299,9 @@ async function promptForSlippiInstallIfNeeded() {
     defaultId: 0,
     cancelId: 1,
     title: "Slippi Launcher Required",
-    message: "Slippi Launcher is not installed or has not been opened yet.",
+    message: "Slippi Launcher is not installed or is missing Dolphin config files.",
     detail:
-      "Melee Chess needs Slippi Launcher to provide Slippi Dolphin and netplay configuration files. Install Slippi Launcher, open it once, then restart Melee Chess.",
+      "Melee Chess needs Slippi Launcher to provide Slippi Dolphin and netplay configuration files. Install Slippi Launcher, open Slippi Dolphin once, then restart Melee Chess.",
   });
 
   if (response === 0) {
