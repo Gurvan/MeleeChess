@@ -1,5 +1,6 @@
 const { app, BrowserWindow, dialog, ipcMain, shell } = require("electron");
 const { execFile } = require("node:child_process");
+const { promisify } = require("node:util");
 const { SlippiGame } = require("@slippi/slippi-js");
 const chokidar = require("chokidar");
 const fs = require("fs-extra");
@@ -10,6 +11,7 @@ const cors = require("cors");
 const PORT = 3001;
 const localServerApp = express();
 const SLIPPI_DOWNLOAD_URL = "https://slippi.gg/downloads";
+const execFileAsync = promisify(execFile);
 
 let localServer;
 let setupPromise;
@@ -25,6 +27,7 @@ function getPaths() {
     buildPath: path.join(__dirname, "build"),
     customReplayFolderPath: path.join(userDataPath, "Replays"),
     dolphinIniPath: path.join(userPath, "Config", "Dolphin.ini"),
+    extractedAppImagePath: path.join(userDataPath, "slippi-appimage"),
     netplayPath,
     slippiLauncherPath: path.join(app.getPath("appData"), "Slippi Launcher"),
     sysGeckoPath: path.join(netplayPath, "Sys", "GameSettings", "GALE01r2.ini"),
@@ -93,7 +96,35 @@ async function getIsoPath(dolphinIniPath) {
     throw new Error(`Could not find the Melee ISO path in ${dolphinIniPath}`);
   }
 
-  return isoPath;
+  return resolveGameImagePath(isoPath);
+}
+
+function isGameImagePath(filePath) {
+  return [".iso", ".gcm", ".rvz", ".wbfs"].includes(path.extname(filePath).toLowerCase());
+}
+
+async function resolveGameImagePath(filePath) {
+  const stats = await fs.stat(filePath);
+
+  if (stats.isFile() && isGameImagePath(filePath)) {
+    return filePath;
+  }
+
+  if (!stats.isDirectory()) {
+    throw new Error(`Configured ISO path is not a supported game image: ${filePath}`);
+  }
+
+  const gameImagePath = await findFile(
+    filePath,
+    (entry) => entry.isFile() && isGameImagePath(entry.name),
+    3,
+  );
+
+  if (!gameImagePath) {
+    throw new Error(`No GameCube/Wii game image was found in ${filePath}`);
+  }
+
+  return gameImagePath;
 }
 
 async function upsertIniValue(filePath, key, value) {
@@ -201,6 +232,35 @@ async function resolveDolphinPath(netplayPath) {
   return foundPath;
 }
 
+async function prepareDolphinExecutable(dolphinPath, extractedAppImagePath) {
+  if (process.platform !== "linux" || !/\.appimage$/i.test(dolphinPath)) {
+    return dolphinPath;
+  }
+
+  const extractedDolphinPath = path.join(
+    extractedAppImagePath,
+    "squashfs-root",
+    "usr",
+    "bin",
+    "dolphin-emu",
+  );
+
+  if (!(await fs.pathExists(extractedDolphinPath))) {
+    await fs.emptyDir(extractedAppImagePath);
+    await execFileAsync(dolphinPath, ["--appimage-extract"], {
+      cwd: extractedAppImagePath,
+      maxBuffer: 1024 * 1024 * 100,
+    });
+  }
+
+  if (!(await fs.pathExists(extractedDolphinPath))) {
+    throw new Error(`Could not extract Slippi Dolphin from ${dolphinPath}`);
+  }
+
+  await fs.chmod(extractedDolphinPath, 0o755);
+  return extractedDolphinPath;
+}
+
 async function pathExistsWithDolphinIni(userPath) {
   return (await fs.pathExists(path.join(userPath, "Config", "Dolphin.ini"))) ? userPath : null;
 }
@@ -268,12 +328,16 @@ async function prepareSlippiRuntime() {
   await fs.ensureDir(paths.customReplayFolderPath);
 
   const isoPath = await getIsoPath(paths.dolphinIniPath);
+  const dolphinPath = await prepareDolphinExecutable(
+    await resolveDolphinPath(paths.netplayPath),
+    paths.extractedAppImagePath,
+  );
   await upsertIniValue(paths.dolphinIniPath, "SlippiReplayDir", paths.customReplayFolderPath);
   await upsertIniValue(paths.dolphinIniPath, "SlippiReplayMonthFolders", "False");
 
   return {
     ...paths,
-    dolphinPath: await resolveDolphinPath(paths.netplayPath),
+    dolphinPath,
     isoPath,
   };
 }
