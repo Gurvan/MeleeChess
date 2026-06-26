@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain } = require("electron");
+const { app, BrowserWindow, dialog, ipcMain, shell } = require("electron");
 const { execFile } = require("node:child_process");
 const { SlippiGame } = require("@slippi/slippi-js");
 const chokidar = require("chokidar");
@@ -9,6 +9,7 @@ const cors = require("cors");
 
 const PORT = 3001;
 const localServerApp = express();
+const SLIPPI_DOWNLOAD_URL = "https://slippi.gg/downloads";
 
 let localServer;
 let setupPromise;
@@ -203,7 +204,9 @@ async function prepareSlippiRuntime() {
   const paths = getPaths();
 
   if (!(await fs.pathExists(paths.slippiNetplayPath))) {
-    throw new Error(`Slippi Launcher netplay folder was not found at ${paths.slippiNetplayPath}`);
+    throw new Error(
+      `Slippi Launcher netplay folder was not found at ${paths.slippiNetplayPath}. Install Slippi Launcher from ${SLIPPI_DOWNLOAD_URL}, then open it once so it can create its netplay files.`,
+    );
   }
 
   await fs.copy(paths.slippiNetplayPath, paths.netplayPath);
@@ -226,6 +229,28 @@ async function getRuntime() {
   }
 
   return setupPromise;
+}
+
+async function promptForSlippiInstallIfNeeded() {
+  const { slippiNetplayPath } = getPaths();
+  if (await fs.pathExists(slippiNetplayPath)) {
+    return;
+  }
+
+  const { response } = await dialog.showMessageBox({
+    type: "warning",
+    buttons: ["Download Slippi", "Not now"],
+    defaultId: 0,
+    cancelId: 1,
+    title: "Slippi Launcher Required",
+    message: "Slippi Launcher is not installed or has not been opened yet.",
+    detail:
+      "Melee Chess needs Slippi Launcher to provide Slippi Dolphin and netplay configuration files. Install Slippi Launcher, open it once, then restart Melee Chess.",
+  });
+
+  if (response === 0) {
+    await shell.openExternal(SLIPPI_DOWNLOAD_URL);
+  }
 }
 
 async function writeGecko(configString) {
@@ -321,6 +346,7 @@ app
     ipcMain.handle("watch-game-result", () => watchGameResult());
 
     startLocalServer(createWindow);
+    promptForSlippiInstallIfNeeded().catch((err) => console.error(err));
 
     app.on("activate", () => {
       if (BrowserWindow.getAllWindows().length === 0) {
