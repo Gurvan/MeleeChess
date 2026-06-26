@@ -12,6 +12,15 @@ const PORT = 3001;
 const localServerApp = express();
 const SLIPPI_DOWNLOAD_URL = "https://slippi.gg/downloads";
 const execFileAsync = promisify(execFile);
+const USER_CONFIG_FILES = [
+  "Dolphin.ini",
+  "GCPadNew.ini",
+  "GCKeyNew.ini",
+  "GFX.ini",
+  "Logger.ini",
+  "Qt.ini",
+  "WiimoteNew.ini",
+];
 
 let localServer;
 let setupPromise;
@@ -28,6 +37,7 @@ function getPaths() {
     customReplayFolderPath: path.join(userDataPath, "Replays"),
     dolphinIniPath: path.join(userPath, "Config", "Dolphin.ini"),
     extractedAppImagePath: path.join(userDataPath, "slippi-appimage"),
+    copiedSysPath: path.join(netplayPath, "Sys"),
     netplayPath,
     slippiLauncherPath: path.join(app.getPath("appData"), "Slippi Launcher"),
     sysGeckoPath: path.join(netplayPath, "Sys", "GameSettings", "GALE01r2.ini"),
@@ -127,19 +137,36 @@ async function resolveGameImagePath(filePath) {
   return gameImagePath;
 }
 
-async function upsertIniValue(filePath, key, value) {
+async function upsertIniSectionValue(filePath, section, key, value) {
   const contents = await fs.readFile(filePath, "utf8");
   const lines = contents.split(/\r?\n/);
+  const sectionPattern = new RegExp(`^\\s*\\[${section}\\]\\s*$`, "i");
+  const anySectionPattern = /^\s*\[[^\]]+\]\s*$/;
   const keyPattern = new RegExp(`^\\s*${key}\\s*=`, "i");
   const nextLine = `${key} = ${value}`;
-  const lineIndex = lines.findIndex((line) => keyPattern.test(line));
+  let sectionIndex = lines.findIndex((line) => sectionPattern.test(line));
 
-  if (lineIndex === -1) {
-    lines.push(nextLine);
-  } else {
-    lines[lineIndex] = nextLine;
+  if (sectionIndex === -1) {
+    lines.push(`[${section}]`, nextLine);
+    await fs.writeFile(filePath, lines.join("\n"), "utf8");
+    return;
   }
 
+  let insertIndex = lines.length;
+  for (let i = sectionIndex + 1; i < lines.length; i += 1) {
+    if (anySectionPattern.test(lines[i])) {
+      insertIndex = i;
+      break;
+    }
+
+    if (keyPattern.test(lines[i])) {
+      lines[i] = nextLine;
+      await fs.writeFile(filePath, lines.join("\n"), "utf8");
+      return;
+    }
+  }
+
+  lines.splice(insertIndex, 0, nextLine);
   await fs.writeFile(filePath, lines.join("\n"), "utf8");
 }
 
@@ -232,9 +259,12 @@ async function resolveDolphinPath(netplayPath) {
   return foundPath;
 }
 
-async function prepareDolphinExecutable(dolphinPath, extractedAppImagePath) {
+async function prepareDolphinExecutable(dolphinPath, netplayPath, extractedAppImagePath) {
   if (process.platform !== "linux" || !/\.appimage$/i.test(dolphinPath)) {
-    return dolphinPath;
+    return {
+      dolphinPath,
+      dolphinSysPath: path.join(netplayPath, "Sys"),
+    };
   }
 
   const extractedAppImageName = path.basename(dolphinPath).replace(/[^a-z0-9._-]/gi, "_");
@@ -260,7 +290,37 @@ async function prepareDolphinExecutable(dolphinPath, extractedAppImagePath) {
   }
 
   await fs.chmod(extractedDolphinPath, 0o755);
-  return extractedDolphinPath;
+  return {
+    dolphinPath: extractedDolphinPath,
+    dolphinSysPath: path.join(sourceExtractPath, "squashfs-root", "usr", "bin", "Sys"),
+  };
+}
+
+async function cleanDolphinSysPath(sysPath) {
+  await fs.remove(path.join(sysPath, "Slippi", "InjectionLists"));
+
+  const gameSettingsPath = path.join(sysPath, "GameSettings");
+  if (!(await fs.pathExists(gameSettingsPath))) {
+    return;
+  }
+
+  const entries = await fs.readdir(gameSettingsPath, { withFileTypes: true });
+  await Promise.all(entries.map((entry) => fs.remove(path.join(gameSettingsPath, entry.name))));
+}
+
+async function copyCleanUserDirectory(sourceUserPath, destinationUserPath) {
+  const configPath = path.join(destinationUserPath, "Config");
+  await fs.emptyDir(destinationUserPath);
+  await fs.ensureDir(configPath);
+
+  await Promise.all(
+    USER_CONFIG_FILES.map(async (configFile) => {
+      const sourcePath = path.join(sourceUserPath, "Config", configFile);
+      if (await fs.pathExists(sourcePath)) {
+        await fs.copy(sourcePath, path.join(configPath, configFile));
+      }
+    }),
+  );
 }
 
 async function pathExistsWithDolphinIni(userPath) {
@@ -269,15 +329,8 @@ async function pathExistsWithDolphinIni(userPath) {
 
 async function resolveSlippiInstall(paths) {
   const launcherCandidates = [
-    path.join(paths.slippiLauncherPath, "playback"),
     path.join(paths.slippiLauncherPath, "netplay-beta"),
     path.join(paths.slippiLauncherPath, "netplay"),
-  ];
-  const userCandidates = [
-    path.join(paths.appDataPath, "slippi-dolphin", "netplay-beta"),
-    path.join(paths.appDataPath, "slippi-dolphin", "netplay"),
-    path.join(paths.appDataPath, "SlippiOnline"),
-    path.join(paths.appDataPath, "SlippiPlayback"),
   ];
 
   for (const launcherPath of launcherCandidates) {
@@ -285,6 +338,11 @@ async function resolveSlippiInstall(paths) {
       continue;
     }
 
+    const userCandidates = [
+      path.join(paths.appDataPath, "slippi-dolphin", "netplay-beta"),
+      path.join(paths.appDataPath, "slippi-dolphin", "netplay"),
+      path.join(paths.appDataPath, "SlippiOnline"),
+    ];
     const bundledUserPath =
       (await pathExistsWithDolphinIni(path.join(launcherPath, "User"))) ||
       (await pathExistsWithDolphinIni(launcherPath));
@@ -326,21 +384,31 @@ async function prepareSlippiRuntime() {
     );
   }
 
+  await fs.emptyDir(paths.netplayPath);
   await fs.copy(slippiInstall.launcherPath, paths.netplayPath);
-  await fs.copy(slippiInstall.userPath, paths.userPath);
+  await copyCleanUserDirectory(slippiInstall.userPath, paths.userPath);
   await fs.ensureDir(paths.customReplayFolderPath);
 
   const isoPath = await getIsoPath(paths.dolphinIniPath);
-  const dolphinPath = await prepareDolphinExecutable(
+  const { dolphinPath, dolphinSysPath } = await prepareDolphinExecutable(
     await resolveDolphinPath(paths.netplayPath),
+    paths.netplayPath,
     paths.extractedAppImagePath,
   );
-  await upsertIniValue(paths.dolphinIniPath, "SlippiReplayDir", paths.customReplayFolderPath);
-  await upsertIniValue(paths.dolphinIniPath, "SlippiReplayMonthFolders", "False");
+  const sysPaths = [...new Set([paths.copiedSysPath, dolphinSysPath])];
+  await Promise.all(sysPaths.map((sysPath) => cleanDolphinSysPath(sysPath)));
+  await upsertIniSectionValue(paths.dolphinIniPath, "General", "LastFilename", isoPath);
+  await upsertIniSectionValue(paths.dolphinIniPath, "Core", "HLE_BS2", "False");
+  await upsertIniSectionValue(paths.dolphinIniPath, "Core", "SlippiSaveReplays", "True");
+  await upsertIniSectionValue(paths.dolphinIniPath, "Core", "SlippiReplayDir", paths.customReplayFolderPath);
+  await upsertIniSectionValue(paths.dolphinIniPath, "Core", "SlippiReplayMonthFolders", "False");
+  await upsertIniSectionValue(paths.dolphinIniPath, "Core", "SlippiJukeboxEnabled", "False");
+  await upsertIniSectionValue(paths.dolphinIniPath, "Core", "SIDevice1", "6");
 
   return {
     ...paths,
     dolphinPath,
+    dolphinSysGeckoPath: path.join(dolphinSysPath, "GameSettings", "GALE01r2.ini"),
     isoPath,
   };
 }
@@ -377,13 +445,15 @@ async function promptForSlippiInstallIfNeeded() {
 }
 
 async function writeGecko(configString) {
-  const { sysGeckoPath, userGeckoPath } = await getRuntime();
-  await fs.ensureDir(path.dirname(sysGeckoPath));
-  await fs.ensureDir(path.dirname(userGeckoPath));
-  await Promise.all([
-    fs.writeFile(sysGeckoPath, configString, "utf8"),
-    fs.writeFile(userGeckoPath, configString, "utf8"),
-  ]);
+  const { dolphinSysGeckoPath, sysGeckoPath, userGeckoPath } = await getRuntime();
+  const geckoPaths = [...new Set([sysGeckoPath, dolphinSysGeckoPath, userGeckoPath])];
+
+  await Promise.all(
+    geckoPaths.map(async (geckoPath) => {
+      await fs.ensureDir(path.dirname(geckoPath));
+      await fs.writeFile(geckoPath, configString, "utf8");
+    }),
+  );
 }
 
 async function startDolphin() {
