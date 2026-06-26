@@ -30,14 +30,9 @@ function getPaths() {
     extractedAppImagePath: path.join(userDataPath, "slippi-appimage"),
     netplayPath,
     slippiLauncherPath: path.join(app.getPath("appData"), "Slippi Launcher"),
-    geckoPaths: [
-      path.join(netplayPath, "Sys", "GameSettings", "GALE01r2.ini"),
-      path.join(netplayPath, "Sys", "GameSettings", "Netplay", "GALE01r2.ini"),
-      path.join(netplayPath, "Sys", "GameSettings", "Playback", "GALE01r2.ini"),
-      path.join(userPath, "GameSettings", "GALE01.ini"),
-      path.join(userPath, "GameSettings", "GALE01r2.ini"),
-    ],
+    sysGeckoPath: path.join(netplayPath, "Sys", "GameSettings", "GALE01r2.ini"),
     userDataPath,
+    userGeckoPath: path.join(userPath, "GameSettings", "GALE01.ini"),
     userPath,
   };
 }
@@ -242,8 +237,10 @@ async function prepareDolphinExecutable(dolphinPath, extractedAppImagePath) {
     return dolphinPath;
   }
 
+  const extractedAppImageName = path.basename(dolphinPath).replace(/[^a-z0-9._-]/gi, "_");
+  const sourceExtractPath = path.join(extractedAppImagePath, extractedAppImageName);
   const extractedDolphinPath = path.join(
-    extractedAppImagePath,
+    sourceExtractPath,
     "squashfs-root",
     "usr",
     "bin",
@@ -251,9 +248,9 @@ async function prepareDolphinExecutable(dolphinPath, extractedAppImagePath) {
   );
 
   if (!(await fs.pathExists(extractedDolphinPath))) {
-    await fs.emptyDir(extractedAppImagePath);
+    await fs.emptyDir(sourceExtractPath);
     await execFileAsync(dolphinPath, ["--appimage-extract"], {
-      cwd: extractedAppImagePath,
+      cwd: sourceExtractPath,
       maxBuffer: 1024 * 1024 * 100,
     });
   }
@@ -272,6 +269,7 @@ async function pathExistsWithDolphinIni(userPath) {
 
 async function resolveSlippiInstall(paths) {
   const launcherCandidates = [
+    path.join(paths.slippiLauncherPath, "playback"),
     path.join(paths.slippiLauncherPath, "netplay-beta"),
     path.join(paths.slippiLauncherPath, "netplay"),
   ];
@@ -379,13 +377,13 @@ async function promptForSlippiInstallIfNeeded() {
 }
 
 async function writeGecko(configString) {
-  const { geckoPaths } = await getRuntime();
-  await Promise.all(
-    geckoPaths.map(async (geckoPath) => {
-      await fs.ensureDir(path.dirname(geckoPath));
-      await fs.writeFile(geckoPath, configString, "utf8");
-    }),
-  );
+  const { sysGeckoPath, userGeckoPath } = await getRuntime();
+  await fs.ensureDir(path.dirname(sysGeckoPath));
+  await fs.ensureDir(path.dirname(userGeckoPath));
+  await Promise.all([
+    fs.writeFile(sysGeckoPath, configString, "utf8"),
+    fs.writeFile(userGeckoPath, configString, "utf8"),
+  ]);
 }
 
 async function startDolphin() {
